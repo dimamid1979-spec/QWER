@@ -1,0 +1,1754 @@
+import logging
+import sqlite3
+import csv
+import os
+import io
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np          # ← вставь вот сюда
+from datetime import datetime, timedelta
+from telebot import TeleBot, types, apihelper
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+import json
+import locale
+# Установка локали для форматирования чисел
+try:
+    locale.setlocale(locale.LC_ALL, 'ru_RU.UTF-8')
+except:
+    locale.setlocale(locale.LC_ALL, '')
+
+# Telegram-API может отвечать медленно, поэтому ждём до 60 с
+apihelper.DEFAULT_TIMEOUT = 60
+
+# Токен и имя БД
+TOKEN   = "7633159566:AAH13R4Xw9ILUHRtoQUZNSl1_UfVnmc9Pqw"
+DB_NAME = "finance_bot.db"
+
+# Логирование
+logging.basicConfig(level=logging.INFO)
+
+# Инициализация бота
+bot = TeleBot(TOKEN)
+
+# Безопасное подключение к БД для многопоточности
+# === Удаляем thread_local, get_conn, полностью! ===
+
+def ensure_indexes():
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_user_date ON transactions(user_id, date)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_user_type ON transactions(user_id, type)')
+        conn.commit()
+
+def init_db():
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        # … все CREATE TABLE …
+        conn.commit()
+    ensure_indexes()            # ← конец init_db
+# ← здесь пустая строка
+
+# ===== ДЕФОЛТНЫЕ КАТЕГОРИИ (user_id = 0) =====
+DEFAULT_EXPENSE = [
+    "🍔 Продукты", "🏠 Аренда/Жильё", "🚕 Такси/Транспорт", "💡 Коммунальные",
+    "📱 Связь/Интернет", "🛍️ Покупки/Магазины", "🥑 Кафе/Рестораны", "🎉 Развлечения",
+    "⚕️ Здоровье/Аптека", "🧒 Дети", "🚗 Авто/Топливо", "✈️ Путешествия",
+    "🏋️‍♂️ Спорт/Фитнес", "🎓 Образование", "🎁 Подарки", "🛠️ Ремонт",
+    "📚 Книги/Подписки", "🐾 Питомцы", "📦 Прочее"
+]
+
+DEFAULT_INCOME = [
+    "💼 Зарплата", "🧾 Подработка", "💸 Возврат долга", "🏦 Банковский процент",
+    "🎁 Подарок", "📈 Инвестиции", "🤑 Бизнес-прибыль", "💵 Продажа вещей",
+    "🎲 Выигрыш", "💰 Прочий доход"
+]
+
+def ensure_default_categories():
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT 1 FROM categories WHERE user_id = 0 LIMIT 1')
+        if cur.fetchone():
+            return                          # уже есть
+        cur.executemany(
+            'INSERT INTO categories (user_id,name,type) VALUES (0,?, "expense")',
+            [(n,) for n in DEFAULT_EXPENSE]
+        )
+        cur.executemany(
+            'INSERT INTO categories (user_id,name,type) VALUES (0,?, "income")',
+            [(n,) for n in DEFAULT_INCOME]
+        )
+        conn.commit()
+        logging.info("Default categories inserted (29 шт.)")
+
+
+
+        # transactions
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS transactions (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id     INTEGER NOT NULL,
+                type        TEXT NOT NULL,
+                amount      REAL NOT NULL,
+                category    TEXT,
+                date        TEXT NOT NULL,
+                description TEXT
+            )
+        ''')
+        # categories
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS categories (
+                user_id INTEGER NOT NULL,
+                name    TEXT    NOT NULL,
+                type    TEXT    NOT NULL,
+                PRIMARY KEY (user_id, name, type)
+            )
+        ''')
+        # debts
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS debts (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id      INTEGER NOT NULL,
+                counterpart  TEXT,
+                amount       REAL,
+                date         TEXT,
+                returned     INTEGER DEFAULT 0,
+                return_date  TEXT,
+                direction    TEXT NOT NULL
+            )
+        ''')
+        # *** ДОБАВЬ ВОТ ЭТУ НОВУЮ ТАБЛИЦУ ***
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS debt_payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                debt_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                date TEXT NOT NULL,
+                FOREIGN KEY(debt_id) REFERENCES debts(id)
+            )
+        ''')
+        conn.commit()
+    ensure_indexes()
+
+def add_user(user):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute('''
+                INSERT INTO users (user_id, first_name, last_name, username, join_date)
+                VALUES (?, ?, ?, ?, ?)
+            ''', (user.id, user.first_name, user.last_name, user.username,
+                  datetime.now().strftime('%Y-%m-%d')))
+            conn.commit()
+        except sqlite3.IntegrityError:
+            pass
+
+def add_transaction(user_id, trans_type, amount, category=None, description=None):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        date = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        cursor.execute('''
+            INSERT INTO transactions (user_id, type, amount, category, date, description)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (user_id, trans_type, amount, category, date, description))
+        conn.commit()
+
+def delete_transaction(user_id, transaction_id):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM transactions WHERE id = ? AND user_id = ?', (transaction_id, user_id))
+        deleted = cursor.rowcount
+        conn.commit()
+        return deleted > 0
+
+def update_transaction(user_id, transaction_id, field, value):
+    allowed = {'amount', 'category', 'description'}
+    if field not in allowed:
+        return False
+    if field == 'amount':
+        try:
+            value = float(value)
+        except ValueError:
+            return False
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute(f'''
+            UPDATE transactions
+            SET {field} = ?
+            WHERE id = ? AND user_id = ?
+        ''', (value, transaction_id, user_id))
+        updated = cursor.rowcount
+        conn.commit()
+        return updated > 0
+
+def get_transaction(user_id, transaction_id):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT * FROM transactions WHERE id = ? AND user_id = ?', (transaction_id, user_id))
+        return cursor.fetchone()
+
+def get_transactions(user_id, start_date=None, end_date=None, limit=100):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        query = 'SELECT * FROM transactions WHERE user_id = ?'
+        params = [user_id]
+        if start_date and end_date:
+            query += ' AND date BETWEEN ? AND ?'
+            params += [start_date, end_date]
+        query += ' ORDER BY date DESC LIMIT ?'
+        params.append(limit)
+        cursor.execute(query, params)
+        return cursor.fetchall()
+
+def get_last_transaction(user_id):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT * FROM transactions WHERE user_id = ? ORDER BY date DESC LIMIT 1', (user_id,))
+        return cursor.fetchone()
+
+def get_category_stats(user_id, start_date=None, end_date=None):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        exp_q = 'SELECT category, SUM(amount) FROM transactions WHERE user_id = ? AND type = "expense"'
+        inc_q = 'SELECT category, SUM(amount) FROM transactions WHERE user_id = ? AND type = "income"'
+        params = [user_id]
+        if start_date and end_date:
+            exp_q += ' AND date BETWEEN ? AND ?'; inc_q += ' AND date BETWEEN ? AND ?'
+            params += [start_date, end_date]
+        exp_q += ' GROUP BY category ORDER BY SUM(amount) DESC'
+        inc_q += ' GROUP BY category ORDER BY SUM(amount) DESC'
+        cursor.execute(exp_q, params); expense_stats = cursor.fetchall()
+        cursor.execute(inc_q, params); income_stats  = cursor.fetchall()
+        return expense_stats, income_stats
+
+def get_balance(user_id):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT SUM(amount) FROM transactions WHERE user_id = ? AND type = "income"', (user_id,))
+        inc = cursor.fetchone()[0] or 0
+        cursor.execute('SELECT SUM(amount) FROM transactions WHERE user_id = ? AND type = "expense"', (user_id,))
+        exp = cursor.fetchone()[0] or 0
+        return inc - exp, inc, exp
+
+def get_categories(user_id, cat_type):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT name FROM categories
+            WHERE type = ? AND (user_id = ? OR user_id = 0)
+            ORDER BY user_id DESC, name
+        ''', (cat_type, user_id))
+        return [row[0] for row in cursor.fetchall()]
+
+def add_category(user_id, name, cat_type):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute('INSERT INTO categories (user_id, name, type) VALUES (?, ?, ?)', (user_id, name, cat_type))
+            conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+def delete_category(user_id, name, cat_type):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM categories WHERE user_id = ? AND name = ? AND type = ?', (user_id, name, cat_type))
+        deleted = cursor.rowcount
+        conn.commit()
+        return deleted > 0
+
+def rename_category(user_id, old_name, new_name, cat_type):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute('UPDATE categories SET name = ? WHERE user_id = ? AND name = ? AND type = ?', (new_name, user_id, old_name, cat_type))
+            cursor.execute('UPDATE transactions SET category = ? WHERE user_id = ? AND category = ? AND type = ?', (new_name, user_id, old_name, cat_type))
+            conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+def format_amount(amount):
+    try:
+        return locale.format_string("%.2f", amount, grouping=True)
+    except:
+        return f"{amount:,.2f}".replace(",", " ").replace(".", ",")
+
+def export_to_csv(user_id):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT type, amount, category, date, description FROM transactions WHERE user_id = ?', (user_id,))
+        rows = cursor.fetchall()
+        if not rows:
+            return None
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(['Type', 'Amount', 'Category', 'Date', 'Description'])
+        for typ, amt, cat, dt, descr in rows:
+            writer.writerow([typ, amt, cat or '', dt, descr or ''])
+        buf.seek(0)
+        return io.BytesIO(buf.getvalue().encode('utf-8'))
+
+# === ОБНОВЛЕННЫЙ КЛАСС UserStateManager ===
+class UserStateManager:
+    def __init__(self, db_path=DB_NAME):
+        self.db_path = db_path
+        self.init_db()
+
+    def init_db(self):
+        # Создание таблицы user_states, если не существует
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS user_states (
+                    user_id INTEGER PRIMARY KEY,
+                    state TEXT,
+                    data TEXT
+                )
+            ''')
+            conn.commit()
+
+    def set_state(self, user_id, state, data=None):
+        # Устанавливает или обновляет состояние пользователя
+        d = json.dumps(data) if data else None
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                'INSERT OR REPLACE INTO user_states (user_id, state, data) VALUES (?, ?, ?)',
+                (user_id, state, d)
+            )
+            conn.commit()
+
+    def get_state(self, user_id):
+        # Получает текущее состояние пользователя
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT state, data FROM user_states WHERE user_id = ?', (user_id,))
+            row = cursor.fetchone()
+            if row:
+                return row[0], json.loads(row[1]) if row[1] else None
+            return None, None
+
+    def clear_state(self, user_id):
+        # Очищает состояние пользователя (например, при /start или сбросе)
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
+            cursor = conn.cursor()
+            cursor.execute('DELETE FROM user_states WHERE user_id = ?', (user_id,))
+            conn.commit()
+
+# Создание экземпляра класса UserStateManager с твоей БД
+state_manager = UserStateManager(DB_NAME)
+# === КОНЕЦ БЛОКА ===================================================================================================================================================
+
+def add_debt(user_id, counterpart, amount, direction='owe'):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        dt = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        cursor.execute('INSERT INTO debts (user_id, counterpart, amount, date, direction) VALUES (?, ?, ?, ?, ?)',
+                       (user_id, counterpart, amount, dt, direction))
+        conn.commit()
+
+def return_debt(user_id, debt_id):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT returned FROM debts WHERE id = ? AND user_id = ?', (debt_id, user_id))
+        row = cursor.fetchone()
+        if not row or row[0] == 1:
+            return False
+        rd = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        cursor.execute('UPDATE debts SET returned = 1, return_date = ? WHERE id = ? AND user_id = ?', (rd, debt_id, user_id))
+        conn.commit()
+        return True
+
+def get_active_debts(user_id):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT id, counterpart, amount, date, direction FROM debts WHERE user_id = ? AND direction = "owe" AND returned = 0 ORDER BY date DESC', (user_id,))
+        return cursor.fetchall()#==============================================================================================================================================================
+
+def add_debt_me(user_id, counterpart, amount):
+    return add_debt(user_id, counterpart, amount, direction='owed')
+
+def get_active_debts_me(user_id):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, counterpart, amount, date FROM debts WHERE user_id = ? AND returned = 0 AND direction = 'owed' ORDER BY date DESC", (user_id,))
+        return cursor.fetchall()
+
+def partial_return_debt(user_id, debt_id, amount):#============================================------------------------------------------------------------------------------------------
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT amount FROM debts WHERE id = ? AND user_id = ? AND returned = 0', (debt_id, user_id))
+        row = cursor.fetchone()
+        if not row:
+            return False
+        current = row[0]
+        if amount > current:
+            return False
+        remain = current - amount
+
+        # --- Сохраняем дату и сумму возврата в историю ---
+        dt = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        cursor.execute(
+            'INSERT INTO debt_payments (debt_id, user_id, amount, date) VALUES (?, ?, ?, ?)',
+            (debt_id, user_id, amount, dt)
+        )
+        # -------------------------------------------------
+
+        if remain > 0:
+            cursor.execute('UPDATE debts SET amount = ? WHERE id = ? AND user_id = ?', (remain, debt_id, user_id))
+        else:
+            rd = dt
+            cursor.execute('UPDATE debts SET amount = 0, returned = 1, return_date = ? WHERE id = ? AND user_id = ?', (rd, debt_id, user_id))
+        conn.commit()
+        return True
+
+def debts_list_markup(debts, prefix="debt_"):
+    markup = InlineKeyboardMarkup()
+    for debt in debts:
+        debt_id = debt[0]
+        counterpart = debt[1]
+        amount = debt[2]
+        date = debt[3]
+        # Можно показать краткую инфу и одну кнопку
+        btn = InlineKeyboardButton(
+            f"{counterpart} | {amount}₽ | {date} | История",
+            callback_data=f"{prefix}history_{debt_id}"
+        )
+        markup.add(btn)
+    return markup
+
+
+def get_debt_payments(debt_id):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT amount, date FROM debt_payments WHERE debt_id = ? ORDER BY date', (debt_id,))
+        return cursor.fetchall()
+
+def format_debt_history(debt_id):
+    payments = get_debt_payments(debt_id)
+    if not payments:
+        return "Возвраты по этому долгу отсутствуют."
+    history = []
+    for i, (amount, date) in enumerate(payments, 1):
+        history.append(f"{i}) {amount} ₽ — {date}")
+    return "История возвратов:\n" + "\n".join(history)
+
+def show_debt_info(user_id, debt_id):
+    with sqlite3.connect(DB_NAME, timeout=30) as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT amount, date, returned, return_date, counterpart FROM debts WHERE id = ? AND user_id = ?', (debt_id, user_id))
+        debt = cursor.fetchone()
+        if not debt:
+            return "Долг не найден."
+        amount, date, returned, return_date, counterpart = debt
+        msg = [f"Кому: {counterpart}",
+               f"Сумма долга: {amount} ₽",
+               f"Дата взятия: {date}"]
+        if returned:
+            msg.append(f"Долг закрыт {return_date}")
+        msg.append(format_debt_history(debt_id))
+        return "\n".join(msg)
+#===============================================================================----------------------------------------------------------------------------
+
+        # Записываем дату частичного возврата в отдельную таблицу
+        dt = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        cursor.execute('INSERT INTO debt_payments (debt_id, user_id, amount, date) VALUES (?, ?, ?, ?)', (debt_id, user_id, amount, dt))
+
+        if remain > 0:
+            cursor.execute('UPDATE debts SET amount = ? WHERE id = ? AND user_id = ?', (remain, debt_id, user_id))
+        else:
+            rd = dt
+            cursor.execute('UPDATE debts SET amount = 0, returned = 1, return_date = ? WHERE id = ? AND user_id = ?', (rd, debt_id, user_id))
+        conn.commit()
+        return True
+#----------------------------------Конец блока 1-------------------------------------------------------------------------------------------------------# -----------------------------------------------------------------Конец блока 1-------------------------------------------------------------------------------------------------------
+# Telegram-API может отвечать медленно, поэтому ждём до 60 с
+apihelper.DEFAULT_TIMEOUT = 60
+
+# Инициализация бота
+bot = TeleBot(TOKEN)
+
+# ───────── Главное меню ─────────
+def main_keyboard():
+    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    buttons = [
+        "➕ Доход", "➖ Расход",
+        "📊 Баланс", "📋 Транзакции",
+        "📈 Статистика", "⚙️ Категории",
+        "💼 Мои Долги", "💼 Долги мне", "❌ Отмена"
+    ]
+    keyboard.add(*buttons)
+    return keyboard
+
+# ───────── Команды /start и /help ─────────
+@bot.message_handler(commands=['start', 'help'])
+def start(message):
+    add_user(message.from_user)
+    state_manager.clear_state(message.from_user.id)
+    bot.send_message(
+        message.chat.id,
+        "💰 *Финансовый помощник*\n\n"
+        "Я помогу вам вести учёт доходов, расходов и долгов!\n"
+        "Используйте кнопки ниже для управления:",
+        parse_mode='Markdown',
+        reply_markup=main_keyboard()
+    )
+
+@bot.message_handler(commands=['reset_all'])
+def reset_all_data(message):
+    uid = message.from_user.id
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM transactions WHERE user_id = ?", (uid,))
+    cur.execute("DELETE FROM debts        WHERE user_id = ?", (uid,))
+    cur.execute("DELETE FROM categories   WHERE user_id = ?", (uid,))
+    conn.commit()
+    conn.close()
+    state_manager.clear_state(uid)
+    bot.send_message(message.chat.id, "❗️ВНИМАНИЕ: Все ваши данные удалены!")
+
+@bot.message_handler(commands=['cancel'])
+def cancel_operation(message):
+    state_manager.clear_state(message.from_user.id)
+    bot.send_message(
+        message.chat.id,
+        "❌ Текущая операция отменена",
+        reply_markup=main_keyboard()
+    )
+
+# ───────── Удаление / редактирование / экспорт ─────────
+@bot.message_handler(commands=['delete_last'])
+def delete_last_transaction(message):
+    user_id = message.from_user.id
+    last_trans = get_last_transaction(user_id)
+    if not last_trans:
+        bot.send_message(message.chat.id, "❌ У вас нет транзакций для удаления")
+        return
+    trans_id = last_trans[0]
+    if delete_transaction(user_id, trans_id):
+        bot.send_message(message.chat.id, f"✅ Последняя транзакция (ID: {trans_id}) удалена")
+    else:
+        bot.send_message(message.chat.id, "❌ Не удалось удалить транзакцию")
+
+@bot.message_handler(commands=['delete'])
+def delete_transaction_command(message):
+    try:
+        trans_id = int(message.text.split()[1])
+        user_id = message.from_user.id
+        if delete_transaction(user_id, trans_id):
+            bot.send_message(message.chat.id, f"✅ Транзакция ID {trans_id} удалена")
+        else:
+            bot.send_message(message.chat.id, "❌ Транзакция не найдена или нет прав")
+    except (IndexError, ValueError):
+        bot.send_message(message.chat.id, "❌ Формат: /delete <ID>")
+
+@bot.message_handler(commands=['edit'])
+def edit_transaction_command(message):
+    try:
+        trans_id = int(message.text.split()[1])
+        user_id = message.from_user.id
+        transaction = get_transaction(user_id, trans_id)
+        if not transaction:
+            bot.send_message(message.chat.id, "❌ Транзакция не найдена")
+            return
+        state_manager.set_state(user_id, 'editing_transaction', {
+            'transaction_id': trans_id,
+            'step': 'select_field'
+        })
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            InlineKeyboardButton("Сумму",       callback_data='edit_amount'),
+            InlineKeyboardButton("Категорию",   callback_data='edit_category'),
+            InlineKeyboardButton("Описание",    callback_data='edit_description'),
+            InlineKeyboardButton("Отмена",      callback_data='edit_cancel')
+        )
+        bot.send_message(
+            message.chat.id,
+            f"✏️ Что изменить в транзакции ID {trans_id}?",
+            reply_markup=kb
+        )
+    except (IndexError, ValueError):
+        bot.send_message(message.chat.id, "❌ Формат: /edit <ID>")
+
+@bot.message_handler(commands=['export'])
+def export_data(message):
+    user_id = message.from_user.id
+    buf = export_to_csv(user_id)
+    if not buf:
+        bot.send_message(message.chat.id, "❌ Нет данных для экспорта")
+        return
+    bot.send_document(
+        message.chat.id,
+        ('transactions.csv', buf),
+        caption="📁 Ваши транзакции в CSV"
+    )
+
+# ───────── Слэш-команды, дублирующие кнопки ─────────
+@bot.message_handler(commands=['income'])
+def income_slash(message):
+    add_income(message)
+
+@bot.message_handler(commands=['expense'])
+def expense_slash(message):
+    add_expense(message)
+
+@bot.message_handler(commands=['balance'])
+def balance_slash(message):
+    show_balance(message)
+
+@bot.message_handler(commands=['trans'])
+def trans_slash(message):
+    show_transactions_menu(message)
+
+@bot.message_handler(commands=['stats'])
+def stats_slash(message):
+    show_stats_menu(message)
+
+@bot.message_handler(commands=['categories'])
+def categories_slash(message):
+    manage_categories(message)
+
+# ───────── Обработчики текстовых кнопок меню ─────────
+# ───────── Reply-кнопка «❌ Отмена» ─────────
+@bot.message_handler(func=lambda m: m.text == "❌ Отмена")
+def cancel_operation(message):
+    # 1. сбрасываем FSM
+    state_manager.clear_state(message.from_user.id)
+
+    # 2. пробуем убрать клаву у ПРЕДЫДУЩЕГО бот-сообщения (если оно было inline)
+    #    ищем самое последнее сообщение бота в этом чате – телега не даёт
+    #    способа «найти своё предыдущее», поэтому берём message_id-1 как 95 % кейсов
+    try:
+        bot.edit_message_reply_markup(
+            chat_id=message.chat.id,
+            message_id=message.message_id - 1,
+            reply_markup=None
+        )
+    except Exception:
+        # молча игнорируем – если предыдущего сообщения не было / уже без клавы
+        pass
+
+    # 3. отправляем уведомление + главное меню
+    bot.send_message(
+        message.chat.id,
+        "❌ Операция отменена",
+        reply_markup=main_keyboard()
+    )
+
+@bot.message_handler(func=lambda m: m.text == "➕ Доход")
+def add_income(message):
+    state_manager.set_state(message.from_user.id, 'waiting_income_amount')
+    bot.send_message(message.chat.id, "💵 *Введите сумму дохода:*", parse_mode='Markdown')
+
+@bot.message_handler(func=lambda m: m.text == "➖ Расход")
+def add_expense(message):
+    state_manager.set_state(message.from_user.id, 'waiting_expense_amount')
+    bot.send_message(message.chat.id, "💸 *Введите сумму расхода:*", parse_mode='Markdown')
+
+@bot.message_handler(func=lambda m: m.text == "📊 Баланс")
+def show_balance(message):
+    balance, inc, exp = get_balance(message.from_user.id)
+    text = (
+        f"📊 *Финансовый баланс:*\n"
+        f"💰 Остаток: {format_amount(balance)}\n"
+        f"📥 Доходы: {format_amount(inc)}\n"
+        f"📤 Расходы: {format_amount(exp)}"
+    )
+    bot.send_message(message.chat.id, text, parse_mode='Markdown')
+
+@bot.message_handler(func=lambda m: m.text == "📋 Транзакции")
+def show_transactions_menu(message):
+    kb = InlineKeyboardMarkup(row_width=2)
+    for label, cb in [
+        ("Сегодня", 'trans_today'), ("Неделя", 'trans_week'),
+        ("Месяц",   'trans_month'), ("Год",    'trans_year'),
+        ("Все",     'trans_all'),   ("Произвольный", 'trans_custom')
+    ]:
+        kb.add(InlineKeyboardButton(label, callback_data=cb))
+    bot.send_message(message.chat.id, "📅 Выберите период:", reply_markup=kb)
+
+@bot.message_handler(func=lambda m: m.text == "📈 Статистика")
+def show_stats_menu(message):
+    keyboard = InlineKeyboardMarkup(row_width=2)
+    buttons = [
+        InlineKeyboardButton("За неделю",      callback_data='stats_week'),
+        InlineKeyboardButton("Текущий месяц",  callback_data='stats_month'),
+        InlineKeyboardButton("За год",         callback_data='stats_year'),
+        InlineKeyboardButton("За всё время",   callback_data='stats_all'),
+        InlineKeyboardButton("Произвольный",   callback_data='stats_custom')
+    ]
+    keyboard.add(*buttons)
+    bot.send_message(
+        message.chat.id,
+        "📊 Выберите период для статистики:",
+        reply_markup=keyboard
+    )
+
+@bot.message_handler(func=lambda m: m.text == "⚙️ Категории")
+def manage_categories(message):
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("➕ Добавить",       callback_data='add_category'),
+        InlineKeyboardButton("🗑️ Удалить",       callback_data='delete_category'),
+        InlineKeyboardButton("✏️ Переименовать", callback_data='rename_category'),
+        InlineKeyboardButton("📋 Мои категории", callback_data='list_categories')
+    )
+    bot.send_message(message.chat.id, "🗂 Управление категориями:", reply_markup=kb)
+
+# ... (предыдущий код без изменений) ...
+
+@bot.message_handler(func=lambda m: m.text == "💼 Мои Долги")
+def debts_menu(message):
+    user_id = message.from_user.id
+    debts = get_active_debts(user_id)
+    total_owed = sum(row[2] for row in debts) if debts else 0
+
+    text = f"💼 *Мои долги (я должен):* {format_amount(total_owed)}"
+
+    if debts:
+        kb = debts_list_markup(debts, prefix="debt_")
+        kb.add(
+            InlineKeyboardButton("➕ Занял", callback_data="debt_borrow"),
+            InlineKeyboardButton("✅ Вернул", callback_data="debt_return"),
+            InlineKeyboardButton("➖ Частично вернул", callback_data="debt_partial"),
+            InlineKeyboardButton("❌ Отмена", callback_data="debt_cancel")
+        )
+        bot.send_message(message.chat.id, text, parse_mode='Markdown', reply_markup=kb)
+    else:
+        bot.send_message(message.chat.id, text + "\n✅ У вас нет активных долгов", parse_mode='Markdown')
+
+@bot.message_handler(func=lambda m: m.text == "💼 Долги мне")
+def debts_me_menu(message):
+    user_id = message.from_user.id
+    debts   = get_active_debts_me(user_id)
+    total   = sum(row[2] for row in debts) if debts else 0
+
+    text = f"💼 *Долги мне (мне должны):* {format_amount(total)}"
+
+    if debts:
+        kb = debts_list_markup(debts, prefix="me_")   # ← кнопки «История» на каждой строке
+        kb.add(
+            InlineKeyboardButton("➕ Должен мне",        callback_data="me_borrow"),
+            InlineKeyboardButton("✅ Вернули",           callback_data="me_return"),
+            InlineKeyboardButton("➖ Частично вернули",  callback_data="me_partial"),
+            InlineKeyboardButton("❌ Отмена",            callback_data="me_cancel")
+        )
+        bot.send_message(message.chat.id, text, parse_mode='Markdown', reply_markup=kb)
+
+    else:
+        # ——— когда долгов нет — показываем те же 4 кнопки меню ———
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            InlineKeyboardButton("➕ Должен мне",        callback_data="me_borrow"),
+            InlineKeyboardButton("✅ Вернули",           callback_data="me_return"),
+            InlineKeyboardButton("➖ Частично вернули",  callback_data="me_partial"),
+            InlineKeyboardButton("❌ Отмена",            callback_data="me_cancel")
+        )
+        bot.send_message(
+            message.chat.id,
+            text + "\n✅ Вам никто не должен",
+            parse_mode='Markdown',
+            reply_markup=kb
+        )
+# ... (остальной код без изменений) ...
+@bot.message_handler(commands=['debug'])
+def debug_handler(message):
+    uid        = message.from_user.id
+    state, data= state_manager.get_state(uid)
+    debts_all  = get_active_debts(uid)
+    debts_me   = get_active_debts_me(uid)
+    text = (
+        f"🛠 DEBUG:\n"
+        f"State: {state}\n"
+        f"Data: {data}\n\n"
+        f"All debts (you owe):\n" + "\n".join(f"• {row}" for row in (debts_all or [])) +
+        f"\n\nDebts to you:\n"       + "\n".join(f"• {row}" for row in (debts_me  or []))
+    )
+    bot.send_message(message.chat.id, text)
+#-----------------------------------------------------------------------Конец Блока 2-----------------------------------------------------------------------------------------
+from telebot.types import CallbackQuery, Message
+from datetime import datetime, timedelta
+import logging
+import locale
+
+# Экранирование MarkdownV2 для телеги
+def escape_md(text: str) -> str:
+    """Исправлено экранирование Markdown"""
+    if not text:
+        return ""
+    to_escape = r'_*[]()~`>#+-=|{}.!'
+    return ''.join(f'\\{c}' if c in to_escape else c for c in str(text))
+
+def parse_dates(text):
+    """Улучшенный парсер дат с поддержкой разных форматов"""
+    try:
+        dates = [line.strip() for line in text.strip().split('\n') if line.strip()]
+        if len(dates) < 2:
+            raise ValueError("❌ Необходимо ввести две даты (начало и конец периода)")
+        
+        date_formats = [
+            "%Y-%m-%d",    # ГГГГ-ММ-ДД
+            "%d.%m.%Y",    # ДД.ММ.ГГГГ
+            "%d/%m/%Y",    # ДД/ММ/ГГГГ
+            "%d-%m-%Y",    # ДД-ММ-ГГГГ
+            "%Y.%m.%d",    # ГГГГ.ММ.ДД
+            "%Y/%m/%d"     # ГГГГ/ММ/ДД
+        ]
+        
+        start_date = end_date = None
+        
+        # Пробуем разные форматы для начала
+        for fmt in date_formats:
+            try:
+                start_date = datetime.strptime(dates[0], fmt)
+                break
+            except ValueError:
+                continue
+        
+        # Пробуем разные форматы для конца
+        for fmt in date_formats:
+            try:
+                end_date = datetime.strptime(dates[1], fmt)
+                break
+            except ValueError:
+                continue
+        
+        if not start_date or not end_date:
+            raise ValueError("❌ Неверный формат дат. Используйте: ГГГГ-ММ-ДД, ДД.ММ.ГГГГ и т.д.")
+        
+        # Добавляем время для корректного фильтра
+        start_date = start_date.replace(hour=0, minute=0, second=0)
+        end_date = end_date.replace(hour=23, minute=59, second=59)
+        
+        if start_date > end_date:
+            raise ValueError("❌ Дата начала должна быть раньше даты окончания")
+        
+        return start_date, end_date
+        
+    except Exception as e:
+        logging.error(f"Date parsing error: {str(e)}")
+        raise ValueError(f"❌ Ошибка обработки дат: {str(e)}")
+
+# Сборка текста статистики
+def build_stats_text(start: datetime, end: datetime, exp_stats, inc_stats) -> str:
+    tot_exp = sum(a for _, a in exp_stats) or 1
+    tot_inc = sum(a for _, a in inc_stats) or 1
+    txt = f"📊 *{escape_md(start.strftime('%d.%m.%Y'))}–{escape_md(end.strftime('%d.%m.%Y'))}*\n\n🔻 Расходы\n"
+    for c, a in exp_stats:
+        category = escape_md(c or "Без категории")
+        txt += f"• {category}: {escape_md(format_amount(a))} \\({escape_md(f'{a*100/tot_exp:.1f}%')}\\)\n"
+    txt += "\n🔺 Доходы\n"
+    for c, a in inc_stats:
+        category = escape_md(c or "Без категории")
+        txt += f"• {category}: {escape_md(format_amount(a))} \\({escape_md(f'{a*100/tot_inc:.1f}%')}\\)\n"
+    txt += f"\n💰 *Баланс:* {escape_md(format_amount(tot_inc - tot_exp))}"
+    return txt
+
+# Вспомогалка — вывод списка транзакций
+# ───────── GOOGLE-STYLE PIE ─────────
+def make_google_style_pie(labels, values, title="Расходы по категориям"):
+    """
+    Яркий pseudo-3D pie-chart: каждый сектор слегка оторван,
+    подписи вынесены наружу, белые линии-стрелки.
+    """
+    if not values:
+        return None
+
+    # ⚫  яркая пользовательская палитра (10 насыщенных оттенков)
+    color_hex = [
+        "#4285F4", "#EA4335", "#FBBC05", "#34A853", "#AA66CC",
+        "#FF7043", "#46BDC6", "#F4511E", "#00ACC1", "#FFB300"
+    ]
+    colors = (color_hex * (len(values) // len(color_hex) + 1))[: len(values)]
+
+    # немного «оторвём» все сектора (равномерно)
+    explode = [0.06] * len(values)
+
+    fig, ax = plt.subplots(figsize=(8, 5.2), facecolor="white")
+    wedges, _ = ax.pie(
+        values,
+        labels=None,               # подписи вручную
+        explode=explode,
+        startangle=140,
+        shadow=True,
+        colors=colors,
+        wedgeprops=dict(edgecolor="white", linewidth=2),
+        radius=1.1                 # чуть больше, чтобы подписи не залезали
+    )
+
+    # ── подписи и стрелочки наружу ──
+    # ── подписи и стрелочки наружу ──
+    kwargs = dict(arrowprops=dict(arrowstyle="-", color="gray", lw=1),
+                  bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", lw=0.6))
+    total = sum(values)
+
+    for i, (w, v) in enumerate(zip(wedges, values)):
+        pct = v * 100 / total
+        if pct < 1:          # ► пропускаем <1 %
+            continue
+        ang = (w.theta2 + w.theta1) / 2.0
+        x = np.cos(np.deg2rad(ang))
+        y = np.sin(np.deg2rad(ang))
+        label = f"{labels[i]} — {pct:.1f}%"
+        ax.annotate(label,
+                    xy=(x, y),
+                    xytext=(1.6 * x, 1.6 * y),   # было 1.4
+                    ha="center", va="center",
+                    fontsize=10,
+                    **kwargs)
+    ax.set_title(title)
+    ax.axis("equal")
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+# ───────── конец функции ─────────# ───────── конец функции ─────────=============================-------------------------------------=================================------------------------------------===========
+
+def send_transactions(ctx, rows, title):
+    logging.info(f"HANDLER: send_transactions | rows={len(rows)} | title={title}")
+    
+    # Определяем источник контекста
+    if isinstance(ctx, CallbackQuery):
+        chat_id = ctx.message.chat.id
+        message_id = ctx.message.message_id
+        is_callback = True
+    elif isinstance(ctx, Message):
+        chat_id = ctx.chat.id
+        message_id = None
+        is_callback = False
+    else:
+        logging.error(f"Unknown context type: {type(ctx)}")
+        return
+    
+    title_esc = escape_md(title)
+    
+    if not rows:
+        txt = f"📭 Нет транзакций {title_esc}"
+        if is_callback:
+            bot.edit_message_text(txt, chat_id, message_id, parse_mode='MarkdownV2')
+        else:
+            bot.send_message(chat_id, txt, parse_mode='MarkdownV2')
+        return
+    
+    inc = exp = 0
+    body = ""
+    for row in rows:
+        try:
+            trans_id, user_id, typ, amt, cat, dt, descr = row
+            arrow = '🟢⬆️' if typ == 'income' else '🔴⬇️'
+            
+            # Парсим дату
+            try:
+                dt_obj = datetime.strptime(dt, '%Y-%m-%d %H:%M:%S')
+                ts = dt_obj.strftime('%d.%m %H:%M')
+            except:
+                ts = dt[5:16]  # Fallback формат
+            
+            cat_esc = escape_md(cat or '—')
+            descr_esc = escape_md(descr or '—')
+            ts_esc = escape_md(ts)
+            
+            body += (
+                f"{arrow} *{escape_md(format_amount(amt))}* \\({cat_esc}\\) `ID:{trans_id}` `{ts_esc}`\n"
+                f"_{descr_esc}_\n\n"
+            )
+            
+            if typ == 'income':
+                inc += amt
+            else:
+                exp += amt
+                
+        except Exception as e:
+            logging.error(f"Error formatting transaction row: {e} | row: {row}")
+    
+    footer = (
+        f"📥 Доходы: {escape_md(format_amount(inc))}\n"
+        f"📤 Расходы: {escape_md(format_amount(exp))}\n"
+        f"💰 Баланс: {escape_md(format_amount(inc - exp))}"
+    )
+    
+    txt = f"📋 *Транзакции {title_esc}*\n\n{body}{footer}"
+    
+    try:
+        if is_callback:
+            bot.edit_message_text(txt, chat_id, message_id, parse_mode='MarkdownV2')
+        else:
+            bot.send_message(chat_id, txt, parse_mode='MarkdownV2')
+    except Exception as e:
+        logging.error(f"Error sending transactions: {e}")
+        # Попробуем отправить без форматирования
+        try:
+            if is_callback:
+                bot.edit_message_text("📋 Список транзакций (упрощенный формат)\n\n" + 
+                                     "\n".join(f"{row[0]}: {row[3]} {row[2]}" for row in rows), 
+                                     chat_id, message_id)
+            else:
+                bot.send_message(chat_id, "📋 Список транзакций (упрощенный формат)\n\n" + 
+                                "\n".join(f"{row[0]}: {row[3]} {row[2]}" for row in rows))
+        except Exception as e2:
+            logging.error(f"Fallback send also failed: {e2}")
+
+# === 1. Обработчик суммы дохода/расхода ===
+@bot.message_handler(func=lambda m: state_manager.get_state(m.from_user.id)[0] in ('waiting_income_amount', 'waiting_expense_amount'))
+def process_amount(message: Message):
+    logging.info("HANDLER: process_amount")
+    try:
+        amt = float(message.text.replace(',', '.')); assert amt > 0
+    except:
+        bot.send_message(
+            message.chat.id,
+            escape_md("❌ Введите положительное число, пример 1500.50"),
+            parse_mode='MarkdownV2'
+        )
+        return
+    uid = message.from_user.id
+    state, _ = state_manager.get_state(uid)
+    ttype = 'income' if state == 'waiting_income_amount' else 'expense'
+    state_manager.set_state(uid, f'confirm_{ttype}_amount', {'amount': amt, 'type': ttype})
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("✅ Да", callback_data='confirm_yes'),
+        InlineKeyboardButton("❌ Нет", callback_data='confirm_no')
+    )
+    bot.send_message(
+        message.chat.id,
+        escape_md(f"❓ {format_amount(amt)} – подтвердить?"),
+        reply_markup=kb,
+        parse_mode='MarkdownV2'
+    )
+
+# === 2. Универсальный callback-обработчик ===
+@bot.callback_query_handler(func=lambda c: True)
+def universal_callback(call: CallbackQuery):
+    uid, data = call.from_user.id, call.data
+    state, sdat = state_manager.get_state(uid)
+    if state is None:
+        state = 'idle'
+    logging.info(f'CALLBACK: {data} | state={state}')
+    bot.answer_callback_query(call.id)
+
+    # --- Категории ---
+    if data == 'cat_cancel':
+        state_manager.clear_state(uid)
+        bot.edit_message_text(
+            escape_md("❌ Операция отменена"),
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    if data.startswith('debt_history_'):
+       debt_id = int(data.split('_')[-1])
+       info = show_debt_info(uid, debt_id)
+       bot.send_message(call.message.chat.id, info)
+       return
+
+    if data.startswith('me_history_'):
+       debt_id = int(data.split('_')[-1])
+       info = show_debt_info(uid, debt_id)
+       bot.send_message(call.message.chat.id, info)
+       return
+
+    if data in ["confirm", "clear_all_confirm"]:
+        bot.answer_callback_query(call.id, "✅ Подтверждено.")
+        # сюда можешь вставить действия, например, удаление долгов
+        return
+
+    if data in ["cancel", "clear_all_cancel"]:
+        bot.answer_callback_query(call.id, "❌ Отменено.")
+        return
+
+    if data == 'list_categories':
+        exp = get_categories(uid, 'expense')
+        inc = get_categories(uid, 'income')
+        text = (
+            "🗂 *Мои категории*\n\n"
+            "🔻 Расходы:\n" + "\n".join(f"• {escape_md(c)}" for c in exp) +
+            "\n\n🔺 Доходы:\n" + "\n".join(f"• {escape_md(c)}" for c in inc)
+        )
+        bot.edit_message_text(
+            text,
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    if data == 'add_category':
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            InlineKeyboardButton("🔻 Расход", callback_data='cat_type_expense'),
+            InlineKeyboardButton("🔺 Доход", callback_data='cat_type_income'),
+            InlineKeyboardButton("❌ Отмена", callback_data='cat_cancel')
+        )
+        bot.edit_message_text(
+            "➕ Выберите, какую категорию добавить:",
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=kb
+        )
+        return
+
+    # --- Новая логика удаления категории ---
+    if data == 'delete_category':
+        клавиатура = InlineKeyboardMarkup(row_width=2)
+        клавиатура.add(
+            InlineKeyboardButton("🔻 Расход", callback_data='del_cat_type_expense'),
+            InlineKeyboardButton("🔺 Доход", callback_data='del_cat_type_income'),
+            InlineKeyboardButton("❌ Отмена", callback_data='cat_cancel')
+        )
+        bot.edit_message_text(
+            "🗑️ Какой тип категории удалить?",
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=клавиатура
+        )
+        return
+
+    if data.startswith('del_cat_type_'):
+        тип = data.split('_')[-1]
+        клавиатура = InlineKeyboardMarkup(row_width=1)
+        for категория in get_categories(uid, тип):
+            клавиатура.add(
+                InlineKeyboardButton(escape_md(категория), callback_data=f'del_cat_{тип}_{категория}')
+            )
+        клавиатура.add(InlineKeyboardButton("❌ Отмена", callback_data='cat_cancel'))
+        bot.edit_message_text(
+            f"🗑️ Выбери категорию для удаления ({'расходы' if тип == 'expense' else 'доходы'}):",
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=клавиатура
+        )
+        return
+
+    if data.startswith('del_cat_'):
+        _, _, тип, название = data.split('_', 3)
+        успешно = delete_category(uid, название, тип)
+        bot.edit_message_text(
+            escape_md(("✅ Удалил" if успешно else "❌ Не удалось удалить") + f" категорию «{название}»"),
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    if data == 'rename_category':
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            InlineKeyboardButton("🔺 Доход", callback_data='ren_cat_type_income'),
+            InlineKeyboardButton("❌ Отмена", callback_data='cat_cancel')
+        )
+        bot.edit_message_text(
+            "✏️ Выберите тип категории для переименования:",
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=kb
+        )
+        return
+
+    if data.startswith('cat_type_'):
+        ttype = data.split('_')[-1]
+        state_manager.set_state(uid, f'waiting_new_{ttype}_category', sdat)
+        bot.edit_message_text(
+            escape_md(f"📂 Введите название новой категории для {ttype}:"),
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    if data.startswith('ren_cat_type_'):
+        ttype = data.split('_')[-1]
+        state_manager.set_state(uid, 'waiting_rename_old', {'type': ttype})
+        kb = InlineKeyboardMarkup(row_width=1)
+        for c in get_categories(uid, ttype):
+            kb.add(InlineKeyboardButton(escape_md(c), callback_data=f'choose_old_{ttype}_{c}'))
+        kb.add(InlineKeyboardButton("❌ Отмена", callback_data='cat_cancel'))
+        bot.edit_message_text(
+            "Выберите категорию для переименования:",
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=kb
+        )
+        return
+
+    if data.startswith('choose_old_'):
+        _, _, ttype, old = data.split('_', 3)
+        state_manager.set_state(uid, 'waiting_rename_new', {'type': ttype, 'old': old})
+        bot.edit_message_text(
+            escape_md(f"Введите новое имя для категории «{old}»:"),
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    # --- Подтверждение суммы (Да/Нет) ---
+    if data in ('confirm_yes', 'confirm_no') and state.startswith('confirm_'):
+        ttype = sdat['type']
+        amt = sdat['amount']
+        if data == 'confirm_yes':
+            state_manager.set_state(uid, f'waiting_{ttype}_category', sdat)
+            kb = InlineKeyboardMarkup(row_width=2)
+            for cat in get_categories(uid, ttype):
+                kb.add(InlineKeyboardButton(
+                    escape_md(cat),
+                    callback_data=f'{ttype}_cat_{cat}'
+                ))
+            kb.add(InlineKeyboardButton(
+                "➕ Новая категория",
+                callback_data=f'new_{ttype}_category'
+            ))
+            bot.edit_message_text(
+                text=escape_md(f"📂 Выберите категорию для {format_amount(amt)}:"),
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=kb,
+                parse_mode='MarkdownV2'
+            )
+        else:
+            state_manager.set_state(uid, f'waiting_{ttype}_amount')
+            bot.edit_message_text(
+                text=escape_md("❌ Введите сумму заново:"),
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+        return
+
+    # --- Выбор категории после подтверждения суммы ---
+    if '_cat_' in data and state.startswith('waiting_') and sdat:
+        ttype, cat = data.split('_cat_', 1)
+        amt = sdat['amount']
+        state_manager.set_state(uid, f'waiting_{ttype}_description', {
+            'amount': amt,
+            'type': ttype,
+            'category': cat
+        })
+        bot.edit_message_text(
+            text=escape_md(f"🖊️ Введите описание для {format_amount(amt)} «{cat}» или /skip:"),
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    # --- Статистика --------------------------------------------------------
+    if data.startswith('stats_'):
+        period = data.split('_', 1)[1]
+        end = datetime.now()
+
+        if period == 'custom':
+            state_manager.set_state(uid, 'waiting_trans_period', {'type': 'statistics'})
+            bot.edit_message_text(
+                escape_md("🗓️ Введите две даты (начало и конец):\n\nГГГГ-ММ-ДД\nГГГГ-ММ-ДД"),
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+            return
+
+        if period == 'today':
+            start = end.replace(hour=0, minute=0, second=0)
+        elif period == 'week':
+            start = end - timedelta(days=end.weekday())
+        elif period == 'month':
+            start = end.replace(day=1)
+        elif period == 'year':
+            start = end.replace(month=1, day=1)
+        else:
+            start = datetime(1970, 1, 1)
+
+        # --- берём статистику ---
+        exp_stats, inc_stats = get_category_stats(
+            uid,
+            f"{start:%Y-%m-%d} 00:00:00",
+            f"{end:%Y-%m-%d} 23:59:59"
+        )
+
+        # ─── Рисуем 3-D пирог ───
+        labels = [c or "Без категории" for c, _ in exp_stats][:10]
+        values = [a for _, a in exp_stats][:10]
+
+        pie_buf = make_google_style_pie(labels, values, "Расходы по категориям")
+        if pie_buf:
+            pie_buf.name = "pie.png"
+            bot.send_document(call.message.chat.id, pie_buf, caption="📊 Расходы по категориям")
+
+        # --- текстовый отчёт ---
+        txt = build_stats_text(start, end, exp_stats, inc_stats)
+        bot.edit_message_text(
+            txt,
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+
+    # --- Транзакции --------------------------------------------------------
+    if data.startswith('trans_'):
+        period = data.split('_', 1)[1]
+        end = datetime.now()
+
+        if period == 'custom':
+            state_manager.set_state(uid, 'waiting_trans_period', {'type': 'transactions'})
+            bot.edit_message_text(
+                escape_md("🗓️ Введите две даты (начало и конец):\n\nГГГГ-ММ-ДД\nГГГГ-ММ-ДД"),
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+            return
+
+        if period == 'today':
+            start = end.replace(hour=0, minute=0, second=0)
+        elif period == 'week':
+            start = end - timedelta(days=end.weekday())
+        elif period == 'month':
+            start = end.replace(day=1)
+        elif period == 'year':
+            start = end.replace(month=1, day=1)
+        else:
+            start = datetime(1970, 1, 1)
+
+        trs = get_transactions(
+            uid,
+            f"{start:%Y-%m-%d} 00:00:00",
+            f"{end:%Y-%m-%d} 23:59:59",
+            limit=100
+        )
+        send_transactions(call, trs, f"{start:%d.%m.%Y}–{end:%d.%m.%Y}")
+        return
+        # --- текстовый отчёт ---
+        txt = build_stats_text(start, end, exp_stats, inc_stats)
+        bot.edit_message_text(
+            txt,
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+        if period == 'today':
+            start = end.replace(hour=0, minute=0, second=0)
+        elif period == 'week':
+            # Исправление: неделя начинается с понедельника
+            start = end - timedelta(days=end.weekday())
+        elif period == 'month':
+            start = end.replace(day=1)
+        elif period == 'year':
+            start = end.replace(month=1, day=1)
+        else:
+            start = datetime(1970, 1, 1)
+
+        trs = get_transactions(
+            uid,
+            f"{start:%Y-%m-%d} 00:00:00",
+            f"{end:%Y-%m-%d} 23:59:59",
+            limit=100
+        )
+        send_transactions(call, trs, f"{start:%d.%m.%Y}–{end:%d.%m.%Y}")
+        return
+
+    # --- Долги мне ------------------------------------------------------------
+    if data == 'me_borrow':
+        state_manager.set_state(uid, 'waiting_me_borrow')
+        bot.edit_message_text(
+            escape_md("Введите: Имя Сумма\nПример: Иван 500"),
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    if data == 'me_return':
+        rows = get_active_debts_me(uid)
+        if not rows:
+            bot.edit_message_text(
+                escape_md("❌ Нет долгов, которые должны вам"),
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+            return
+
+        kb = InlineKeyboardMarkup(row_width=1)
+        for did, who, amt, _ in rows:
+            kb.add(InlineKeyboardButton(
+                escape_md(f"{who} — {format_amount(amt)} (ID: {did})"),
+                callback_data=f"me_ret_{did}"
+            ))
+        kb.add(InlineKeyboardButton("❌ Отмена", callback_data="me_cancel"))
+
+        bot.edit_message_text(
+            escape_md("Выберите, чей долг погашён:"),
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=kb,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+        # ---------- «Вернули долг мне» (ЕДИНОКЛИК, без доп. вопроса) ----------
+    if data.startswith('me_ret_'):
+        did = int(data.rsplit('_', 1)[-1])          # ID долга = последний сегмент
+        ok  = return_debt(uid, did)                 # сразу помечаем как погашённый
+        date = datetime.now().strftime('%Y-%m-%d')
+
+        if ok:
+            bot.edit_message_text(
+                escape_md(f"✅ Возврат долга ID {did} зарегистрирован ({date})"),
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+        else:
+            bot.edit_message_text(
+                escape_md("❌ Не удалось отметить возврат. Возможно, долг уже погашен."),
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+
+        state_manager.clear_state(uid)              # сброс состояния
+        return
+    
+    # --- Частичное погашение (мне должны) ----------------------------------
+    if data == 'me_partial':
+        rows = get_active_debts_me(uid)
+        if not rows:
+            bot.edit_message_text(
+                escape_md("❌ Нет долгов для частичного погашения"),
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+            return
+
+        kb = InlineKeyboardMarkup(row_width=1)
+        for did, who, amt, _ in rows:
+            kb.add(InlineKeyboardButton(
+                escape_md(f"{who} — {format_amount(amt)} (ID: {did})"),
+                callback_data=f"me_partial_{did}"
+            ))
+        kb.add(InlineKeyboardButton("❌ Отмена", callback_data="me_cancel"))
+
+        bot.edit_message_text(
+            escape_md("Выберите долг для частичного погашения:"),
+            call.message.chat.id,
+            call.message.message_id,
+            reply_markup=kb,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    if data.startswith('me_partial_'):
+        did = int(data.split('_')[2])
+        state_manager.set_state(uid, 'waiting_me_partial_amount', {'debt_id': did})
+        bot.edit_message_text(
+            escape_md("💶 Введите сумму частичного погашения:"),
+            call.message.chat.id, call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    if data == 'me_balance':
+        rows  = get_active_debts_me(uid)
+        total = sum(r[2] for r in rows)
+        bot.edit_message_text(
+            escape_md(f"💼 Общий долг вам: {format_amount(total)}"),
+            call.message.chat.id, call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    # --- Мои долги ---
+    if data == 'debt_borrow':
+        state_manager.set_state(uid, 'waiting_debt_borrow')
+        bot.edit_message_text(
+            escape_md("Введите: Имя Сумма\nПример: Иван 500"),
+            call.message.chat.id, call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    if data == 'debt_return':
+        debts = get_active_debts(uid)
+        if not debts:
+            bot.edit_message_text(
+                escape_md("❌ Нет активных долгов"),
+                call.message.chat.id, call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+            return
+        kb = InlineKeyboardMarkup(row_width=1)
+        for did, who, amt, _, _ in debts:
+            kb.add(InlineKeyboardButton(
+                escape_md(f"{who} — {format_amount(amt)} (ID: {did})"),
+                callback_data=f'debt_ret_{did}'
+            ))
+        kb.add(InlineKeyboardButton("❌ Отмена", callback_data='debt_cancel'))
+        bot.edit_message_text(
+            escape_md("Выберите долг для погашения:"),
+            call.message.chat.id, call.message.message_id,
+            reply_markup=kb,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    # ---------- «Вернул долг» (ЕДИНОКЛИК) -------------------------------
+    if data.startswith('debt_ret_'):
+        did  = int(data.rsplit('_', 1)[-1])        # ID долга
+
+        ok   = return_debt(uid, did)               # сразу закрываем долг
+        date = datetime.now().strftime('%Y-%m-%d')
+
+        if ok:
+            bot.edit_message_text(
+                escape_md(f"✅ Долг ID {did} закрыт ({date})"),
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+        else:
+            bot.edit_message_text(
+                escape_md("❌ Не удалось закрыть долг. Возможно, он уже погашен."),
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+
+        state_manager.clear_state(uid)             # чтобы не застревать в старом state
+        return    
+    if data == 'debt_partial':
+        debts = get_active_debts(uid)
+        if not debts:
+            bot.edit_message_text(
+                escape_md("❌ Нет долгов для частичного возврата"),
+                call.message.chat.id, call.message.message_id,
+                parse_mode='MarkdownV2'
+            )
+            return
+        kb = InlineKeyboardMarkup(row_width=1)
+        for did, who, amt, _, _ in debts:
+            kb.add(InlineKeyboardButton(
+                escape_md(f"{who} — {format_amount(amt)} (ID: {did})"),
+                callback_data=f'debt_partial_{did}'
+            ))
+        kb.add(InlineKeyboardButton("❌ Отмена", callback_data='debt_cancel'))
+        bot.edit_message_text(
+            escape_md("Выберите долг для частичного возврата:"),
+            call.message.chat.id, call.message.message_id,
+            reply_markup=kb,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    if data.startswith('debt_partial_'):
+        did = int(data.split('_')[2])
+        state_manager.set_state(uid, 'waiting_debt_partial_amount', {'debt_id': did})
+        bot.edit_message_text(
+            escape_md("💶 Введите сумму частичного возврата:"),
+            call.message.chat.id, call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    if data == 'debt_balance':
+        rows  = get_active_debts(uid)
+        total = sum(r[2] for r in rows)
+        bot.edit_message_text(
+            escape_md(f"💼 Сумма моих долгов: {format_amount(total)}"),
+            call.message.chat.id, call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+    # --- Отмена для долгов меня и мной ---
+    if data in ('me_cancel', 'debt_cancel'):
+        state_manager.clear_state(uid)
+        bot.edit_message_text(
+            escape_md("❌ Операция отменена"),
+            call.message.chat.id, call.message.message_id,
+            parse_mode='MarkdownV2'
+        )
+        return
+
+@bot.message_handler(
+    func=lambda m: state_manager.get_state(m.from_user.id)[0] in [
+        'waiting_income_description', 'waiting_expense_description'
+    ]
+)
+def process_description(message: Message):
+    uid = message.from_user.id
+    state, sdat = state_manager.get_state(uid)
+    desc = message.text if message.text != '/skip' else None
+    ttype = 'income' if state == 'waiting_income_description' else 'expense'
+    data = sdat.copy() if sdat else {}
+    amt = data.get('amount')
+    cat = data.get('category')
+    if not amt or not cat:
+        bot.send_message(message.chat.id, escape_md("❌ Что-то пошло не так. Начните заново."), parse_mode='MarkdownV2')
+        state_manager.clear_state(uid)
+        return
+    # Сохраняем транзакцию!
+    add_transaction(uid, ttype, amt, cat, desc)
+    state_manager.clear_state(uid)
+    bot.send_message(
+        message.chat.id,
+        escape_md(f"✅ {ttype.capitalize()} зачислен: {format_amount(amt)} в категорию «{cat}»"),
+        parse_mode='MarkdownV2'
+    )
+
+@bot.message_handler(func=lambda m: state_manager.get_state(m.from_user.id)[0] in ('waiting_new_expense_category', 'waiting_new_income_category'))
+def add_new_category_handler(message):
+    uid = message.from_user.id
+    state, sdat = state_manager.get_state(uid)
+    cat_type = 'expense' if state == 'waiting_new_expense_category' else 'income'
+    cat_name = message.text.strip()
+    if not cat_name:
+        bot.send_message(message.chat.id, "❌ Название не должно быть пустым.")
+        return
+    ok = add_category(uid, cat_name, cat_type)
+    if ok:
+        bot.send_message(message.chat.id, f"✅ Категория '{cat_name}' добавлена в {cat_type}.", reply_markup=main_keyboard())
+    else:
+        bot.send_message(message.chat.id, f"❌ Такая категория уже есть.", reply_markup=main_keyboard())
+    state_manager.clear_state(uid)
+
+# === Обработчик ввода "Мои долги" ============================================================================================================================================
+@bot.message_handler(
+    func=lambda m: state_manager.get_state(m.from_user.id)[0] == 'waiting_debt_borrow'
+)
+def debt_borrow_handler(message):
+    uid = message.from_user.id
+    text = message.text.strip()
+    try:
+        parts = text.rsplit(' ', 1)
+        if len(parts) < 2:
+            raise ValueError
+        name = parts[0].strip()
+        amount = float(parts[1].replace(',', '.'))
+        assert amount > 0
+    except Exception:
+        bot.send_message(message.chat.id, "❌ Введите: Кому и за что Сумма\n\nПример: Диме Иванову для покупки авто 1000000")
+        return
+    add_debt(uid, name, amount, direction='owe')
+    bot.send_message(message.chat.id, f"✅ Долг {amount:.2f} руб. для '{name}' добавлен.", reply_markup=main_keyboard())
+    state_manager.clear_state(uid)
+# === Обработчик ввода "Долги мне" =================================================================================================================================================
+@bot.message_handler(
+    func=lambda m: state_manager.get_state(m.from_user.id)[0] == 'waiting_me_borrow'
+)
+def me_borrow_handler(message):
+    uid = message.from_user.id
+    text = message.text.strip()
+    try:
+        parts = text.rsplit(' ', 1)
+        if len(parts) < 2:
+            raise ValueError
+        name = parts[0].strip()
+        amount = float(parts[1].replace(',', '.'))
+        assert amount > 0
+    except Exception:
+        bot.send_message(message.chat.id, "❌ Введите: От кого и за что Сумма\n\nПример: Вася за возврат долга 2000")
+        return
+    add_debt_me(uid, name, amount)
+    bot.send_message(message.chat.id, f"✅ Долг в вашу пользу {amount:.2f} руб. для '{name}' добавлен.", reply_markup=main_keyboard())
+    state_manager.clear_state(uid)
+# === Обработчик частичного погашения "Долги мне" ===
+@bot.message_handler(
+    func=lambda m: state_manager.get_state(m.from_user.id)[0] == 'waiting_me_partial_amount'
+)
+def me_partial_return_handler(message):
+    uid = message.from_user.id
+    state, sdat = state_manager.get_state(uid)
+    try:
+        amount = float(message.text.replace(',', '.'))
+        assert amount > 0
+        debt_id = sdat.get('debt_id')
+    except Exception:
+        bot.send_message(message.chat.id, "❌ Введите корректную сумму.")
+        return
+    ok = partial_return_debt(uid, debt_id, amount)
+    bot.send_message(message.chat.id, "✅ Часть долга отмечена." if ok else "❌ Не удалось провести операцию.", reply_markup=main_keyboard())
+    state_manager.clear_state(uid)
+
+# === Обработчик частичного погашения "Мои долги" ===
+@bot.message_handler(
+    func=lambda m: state_manager.get_state(m.from_user.id)[0] == 'waiting_debt_partial_amount'
+)
+def debt_partial_return_handler(message):
+    uid = message.from_user.id
+    state, sdat = state_manager.get_state(uid)
+    try:
+        amount = float(message.text.replace(',', '.'))
+        assert amount > 0
+        debt_id = sdat.get('debt_id')
+    except Exception:
+        bot.send_message(message.chat.id, "❌ Введите корректную сумму.")
+        return
+    ok = partial_return_debt(uid, debt_id, amount)
+    bot.send_message(message.chat.id, "✅ Часть долга отмечена." if ok else "❌ Не удалось провести операцию.", reply_markup=main_keyboard())
+    state_manager.clear_state(uid)
+
+# Обработчик для произвольных периодов
+@bot.message_handler(func=lambda m: state_manager.get_state(m.from_user.id)[0] == 'waiting_trans_period')
+def handle_custom_period(message):
+    """Обработка произвольного периода с улучшенной обратной связью"""
+    user_id = message.from_user.id
+    state, sdata = state_manager.get_state(user_id)
+    
+    try:
+        start_date, end_date = parse_dates(message.text)
+        period_type = sdata.get('type', 'transactions')
+        
+        if period_type == 'transactions':
+            transactions = get_transactions(
+                user_id,
+                start_date.strftime('%Y-%m-%d %H:%M:%S'),
+                end_date.strftime('%Y-%m-%d %H:%M:%S')
+            )
+            title = f"{start_date.strftime('%d.%m.%Y')}-{end_date.strftime('%d.%m.%Y')}"
+            
+            if not transactions:
+                bot.send_message(message.chat.id, f"📭 Нет транзакций за период {title}")
+            else:
+                send_transactions(message, transactions, title)
+        
+        elif period_type == 'statistics':
+            exp_stats, inc_stats = get_category_stats(
+                user_id,
+                start_date.strftime('%Y-%m-%d %H:%M:%S'),
+                end_date.strftime('%Y-%m-%d %H:%M:%S')
+            )
+            
+            if not exp_stats and not inc_stats:
+                bot.send_message(message.chat.id, "📭 Нет данных для статистики за выбранный период")
+            else:
+                text = build_stats_text(start_date, end_date, exp_stats, inc_stats)
+                bot.send_message(message.chat.id, text, parse_mode='MarkdownV2')
+    
+    except ValueError as e:
+        bot.send_message(message.chat.id, str(e))
+    except Exception as e:
+        logging.exception("Unexpected error in handle_custom_period")
+        bot.send_message(message.chat.id, "❌ Произошла непредвиденная ошибка при обработке периода")
+    
+    state_manager.clear_state(user_id)
+#------------------------------------------------------
+#------------------------------------------------------------------------------------------Блок 4   ====         -------------------=======================================
+# ==================== Точка входа ====================
+if __name__ == "__main__":
+    init_db()                       # создаём таблицы и индексы
+    ensure_default_categories()     # вставляем дефолт-категории (1 раз)
+    
+    logging.info("Bot started")
+    bot.infinity_polling()
